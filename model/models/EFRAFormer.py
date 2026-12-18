@@ -314,10 +314,15 @@ class EvidentialDSFusion(nn.Module):
                 prior = self._soft_prior(prev, opt.shape[-2:])
                 pair, _ = self._combine(pair, prior)
 
-            # Two confident opinions can yield a much larger strength than either input.
+            # One scale per pixel preserves belief ratios even when several classes saturate.
             belief, uncertainty = pair
             strength = belief.shape[1] / uncertainty.clamp_min(_EPS)
-            fused_alpha = 1.0 + (belief * strength).clamp(0.0, self.max_evidence)
+            fused_evidence = (belief * strength).clamp_min(0.0)
+            peak = fused_evidence.max(dim=1, keepdim=True)[0]
+            scale = (self.max_evidence / peak.clamp_min(_EPS)).clamp_max(1.0)
+            # If fp32 rounding overshoots the cap, lower the shared scale for all classes.
+            scale = torch.where(peak * scale > self.max_evidence, scale * (1.0 - _EPS), scale)
+            fused_alpha = 1.0 + fused_evidence * scale
 
             reliability_o = 1.0 - opt_opinion[1] + _EPS
             reliability_a = 1.0 - aux_opinion[1] + _EPS
@@ -475,7 +480,7 @@ class BARH(nn.Module):
         super().__init__()
         self.fuse = _conv_bn(channels + skip_channels + prior_channels, width)
         self.edge_features = nn.Sequential(
-            nn.SiLU(),
+            nn.Identity(),  # Keep checkpoint indices while using only the activation in fuse.
             _SafeBatchNorm2d(width),
             nn.Conv2d(width, width, 3, padding=1, bias=False),
         )
@@ -498,8 +503,10 @@ class BARH(nn.Module):
 
 
 def _make_backbone(name, in_chans, out_indices, pretrained):
-    # Preserve the ResNet parameter/state layout even on singleton training maps.
-    kwargs = {"norm_layer": _SafeBatchNorm2d} if "resnet" in name else {}
+    """Build a five-stage ResNet encoder, leaving ResNetV2's NormAct interface intact."""
+    kwargs = {}
+    if "resnet" in name and "resnetv2" not in name:
+        kwargs["norm_layer"] = _SafeBatchNorm2d
     return timm.create_model(
         name, in_chans=in_chans, features_only=True, output_stride=32,
         out_indices=out_indices, pretrained=pretrained, **kwargs,
@@ -507,7 +514,10 @@ def _make_backbone(name, in_chans, out_indices, pretrained):
 
 
 class EFRAFormer(nn.Module):
-    """Dual-encoder segmenter. Set use_ir for a four-channel RGB+IR backbone."""
+    """Dual-encoder segmenter for five-stage ResNet backbones (default swsl_resnet50).
+
+    Set use_ir for a four-channel RGB+IR backbone.
+    """
 
     def __init__(self, num_classes=6, use_ir=False, decode_channels=128, num_heads=8,
                  pretrained=True, backbone_name="swsl_resnet50",

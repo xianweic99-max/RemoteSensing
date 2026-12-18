@@ -81,10 +81,13 @@ class MorphologicalEdgeLoss(nn.Module):
         prediction = logits.sigmoid() * inner
         dims = (1, 2, 3)
         overlap = (prediction * target).sum(dim=dims)
-        mass = prediction.sum(dim=dims) + target.sum(dim=dims)
-        # A sample without any valid neighborhood contributes zero.
-        dice = 1.0 - (2.0 * overlap + _EPS) / (mass + _EPS)
-        return 0.5 * (_masked_mean(bce, inner) + dice.mean())
+        edge_count = target.sum(dim=dims)
+        has_edge = edge_count > 0.5
+        mass = prediction.sum(dim=dims) + edge_count
+        dice = 1.0 - (2.0 * overlap + 1.0) / (mass + 1.0)
+        # Only BCE supervises edge-free patches. An empty Dice mean stays on the graph.
+        dice_mean = (dice * has_edge).sum() / has_edge.sum().clamp_min(1)
+        return 0.5 * (_masked_mean(bce, inner) + dice_mean)
 
 
 class EFRAFormerLoss(nn.Module):
@@ -96,14 +99,15 @@ class EFRAFormerLoss(nn.Module):
         super().__init__()
         if len(stage_weights) != 3:
             raise ValueError("Expected three stage weights in fine-to-coarse order")
-        self.ignore_index = ignore_index
+        # None keeps every in-range class but still masks out-of-range labels.
+        self.ignore_index = -100 if ignore_index is None else ignore_index
         self.stage_weights = tuple(stage_weights)
         self.edl_weight = edl_weight
         self.brca_weight = brca_weight
         self.edge_weight = edge_weight
         self.main_loss = JointLoss(
-            SoftCrossEntropyLoss(smooth_factor=0.05, ignore_index=ignore_index),
-            DiceLoss(smooth=0.05, ignore_index=ignore_index),
+            SoftCrossEntropyLoss(smooth_factor=0.05, ignore_index=self.ignore_index),
+            DiceLoss(smooth=0.05, ignore_index=self.ignore_index),
             1.0, 1.0,
         )
         self.edl = EvidentialDirichletLoss(kl_weight)
