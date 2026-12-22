@@ -53,9 +53,9 @@ def img_writer(inp):
 def get_args():
     parser = argparse.ArgumentParser()
     arg = parser.add_argument
-    arg("-c", "--config_path", type=Path, default=r'MMRSSeg/config/vaihingen/csfaformer.py', help="Path to config")
-    arg("-o", "--output_path", type=Path, default=r'MMRSSeg/fig_results/vaihingen/csfaformer', help="Path where to save resulting masks.")
-    arg("-t", "--tta", help="Test time augmentation.", default="d4", choices=["lr", "d4", "lr"])
+    arg("-c", "--config_path", type=Path, default=r'config/vaihingen/efraformer.py', help="Path to config")
+    arg("-o", "--output_path", type=Path, default=None, help="Path where to save resulting masks. Defaults to config.test_output_dir + _<tta>.")
+    arg("-t", "--tta", help="Test time augmentation.", default="d4", choices=["none", "lr", "d4"])
     arg("--rgb", help="whether output rgb images", type=bool, default=True)
     return parser.parse_args()
 
@@ -63,9 +63,15 @@ def get_args():
 def main():
     seed_everything(42)
     args = get_args()
-    config = py2cfg(args.config_path)
-    args.output_path.mkdir(exist_ok=True, parents=True)
-    model = Supervision_Train.load_from_checkpoint(os.path.join(config.weights_path, config.test_weights_name+'.ckpt'), config=config)
+    config = apply_exp_config(py2cfg(args.config_path), args.config_path)
+    tta_tag = args.tta if args.tta in ('d4', 'lr') else 'none'
+    output_path = resolve_test_output_path(config, args.config_path, tta_tag, args.output_path)
+    test_log_path = resolve_test_log_path(config, args.config_path, tta_tag)
+    setup_file_logging(test_log_path, header=f"TEST {config.dataset_name}/{config.exp_name} tta={tta_tag}")
+    ckpt_path = os.path.join(config.weights_path, config.test_weights_name + '.ckpt')
+    print(f"[Test] config={args.config_path} | ckpt={ckpt_path} | tta={tta_tag} | out={output_path} | log={test_log_path}")
+    output_path.mkdir(exist_ok=True, parents=True)
+    model = Supervision_Train.load_from_checkpoint(ckpt_path, config=config)
     model.cuda(config.gpus[0])
     evaluator = Evaluator(num_class=config.num_classes)
     evaluator.reset()
@@ -116,11 +122,16 @@ def main():
                     deaug_pred = transformer.deaugment_mask(aug_pred)
                     if pred is None:
                         pred = deaug_pred
-                    pred += deaug_pred
+                    else:
+                        pred += deaug_pred
                 raw_predictions = pred / len(transforms)
             else:
                 tik = time.time()
-                raw_predictions = model(input['img'].cuda(config.gpus[0]), input['ir'].cuda(config.gpus[0]), input['dsm'].cuda(config.gpus[0]))
+                raw_predictions = model(
+                    input['img'].cuda(config.gpus[0]),
+                    input['ir'].cuda(config.gpus[0]).float(),
+                    input['dsm'].cuda(config.gpus[0]).float(),
+                )
                 tok = time.time()
                 total_time += tok - tik
 
@@ -134,7 +145,7 @@ def main():
                 mask = predictions[i].cpu().numpy()
                 evaluator.add_batch(pre_image=mask, gt_image=masks_true[i].cpu().numpy())
                 mask_name = image_ids[i]
-                results.append((mask, str(args.output_path / mask_name), args.rgb))
+                results.append((mask, str(output_path / mask_name), args.rgb))
         avg_time = total_time / len(test_loader)
     iou_per_class = evaluator.Intersection_over_Union()
     f1_per_class = evaluator.F1()
