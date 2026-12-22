@@ -69,6 +69,7 @@ def main():
     test_log_path = resolve_test_log_path(config, args.config_path, tta_tag)
     setup_file_logging(test_log_path, header=f"TEST {config.dataset_name}/{config.exp_name} tta={tta_tag}")
     ckpt_path = os.path.join(config.weights_path, config.test_weights_name + '.ckpt')
+    warn_versioned_checkpoints(config.weights_path, config.test_weights_name, is_train=False)
     print(f"[Test] config={args.config_path} | ckpt={ckpt_path} | tta={tta_tag} | out={output_path} | log={test_log_path}")
     output_path.mkdir(exist_ok=True, parents=True)
 

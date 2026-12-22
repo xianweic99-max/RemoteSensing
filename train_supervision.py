@@ -112,6 +112,8 @@ def setup_file_logging(log_path, header=None):
 
 def apply_exp_config(config, config_path):
     """Unify checkpoint, log, TensorBoard, and test output paths from config.exp_name."""
+    if getattr(config, "_exp_config_applied", False):
+        return config
     cfg_path = Path(config_path)
     dataset_name = getattr(config, "dataset_name", None) or cfg_path.parent.name
     explicit_exp = getattr(config, "exp_name", None)
@@ -145,7 +147,29 @@ def apply_exp_config(config, config_path):
         config.test_log_dir = f"logs/{dataset_name}"
     if not getattr(config, "test_output_dir", None):
         config.test_output_dir = f"fig_results/{dataset_name}/{exp_name}"
+    config._exp_config_applied = True
     return config
+
+
+def warn_versioned_checkpoints(weights_path, weights_name, is_train=False, resume_ckpt_path=None):
+    """Warn if PL 1.9.x ModelCheckpoint would create or has created -v*.ckpt files."""
+    wdir = Path(weights_path)
+    primary = wdir / f"{weights_name}.ckpt"
+    versioned = sorted(wdir.glob(f"{weights_name}-v*.ckpt")) if wdir.exists() else []
+    if is_train:
+        if (not resume_ckpt_path) and (primary.exists() or versioned):
+            print(
+                f"[WARNING] Existing checkpoint found in {wdir} "
+                f"(primary={primary.exists()}, versioned={[p.name for p in versioned]}). "
+                f"PyTorch Lightning 1.9 will save new best checkpoints as '{weights_name}-v*.ckpt' "
+                f"while test scripts load '{primary.name}'. "
+                f"Use a new exp_name/date or clean '{wdir}' before starting a fresh run."
+            )
+    elif versioned:
+        print(
+            f"[WARNING] Found versioned checkpoints in {wdir}: {[p.name for p in versioned]}. "
+            f"Currently loading '{primary.name}' — verify it is the intended best checkpoint."
+        )
 
 
 def resolve_test_output_path(config, config_path, tta_tag, cli_output_path=None):
@@ -207,7 +231,7 @@ class Supervision_Train(pl.LightningModule):
         if (not step_scheduler) and sch is not None and self.trainer.is_last_batch and (self.trainer.current_epoch + 1) % 1 == 0:
             sch.step()
 
-        return {"loss": loss}
+        return {"loss": loss.detach()}
 
     def _sync_evaluator(self, evaluator):
         if torch.distributed.is_available() and torch.distributed.is_initialized():
@@ -268,7 +292,7 @@ class Supervision_Train(pl.LightningModule):
             self.metrics_val.add_batch(mask[i].cpu().numpy(), pre_mask[i].cpu().numpy())
 
         loss_val = self.loss(prediction, mask, dsm)
-        return {"loss_val": loss_val}
+        return {"loss_val": loss_val.detach()}
 
     def validation_epoch_end(self, outputs):
         self._sync_evaluator(self.metrics_val)
@@ -319,6 +343,12 @@ def main():
             f"ckpt={config.weights_path}/{config.weights_name}.ckpt | "
             f"tb={config.tb_log_dir}/{config.log_name} | "
             f"log={config.train_log_path}"
+        )
+        warn_versioned_checkpoints(
+            config.weights_path,
+            config.weights_name,
+            is_train=True,
+            resume_ckpt_path=config.resume_ckpt_path,
         )
     seed_everything(42)
 
