@@ -94,14 +94,15 @@ class EFRAFormerLoss(nn.Module):
     """Use the main segmentation loss alone when given eval-mode logits."""
 
     def __init__(self, ignore_index=255, stage_weights=(0.40, 0.25, 0.15),
-                 edl_weight=0.25, kl_weight=0.05, brca_weight=0.20,
-                 temperature=2.0, edge_weight=0.20):
+                 edl_weight=0.15, kl_weight=0.05, brca_weight=0.20,
+                 temperature=2.0, edge_weight=0.20, aux_seg_weight=0.40):
         super().__init__()
         if len(stage_weights) != 3:
             raise ValueError("Expected three stage weights in fine-to-coarse order")
         # None keeps every in-range class but still masks out-of-range labels.
         self.ignore_index = -100 if ignore_index is None else ignore_index
         self.stage_weights = tuple(stage_weights)
+        self.aux_seg_weight = aux_seg_weight
         self.edl_weight = edl_weight
         self.brca_weight = brca_weight
         self.edge_weight = edge_weight
@@ -123,7 +124,14 @@ class EFRAFormerLoss(nn.Module):
         valid = (labels >= 0) & (labels < out.shape[1]) & (labels != self.ignore_index)
         labels = labels.long().masked_fill(~valid, self.ignore_index)
         if not valid.any():
-            return out.float().sum() * 0.0
+            # Keep every prediction connected even if only this DDP rank has no labels.
+            zero = out.float().sum() * 0.0
+            if aux is not None:
+                for value in aux.values():
+                    tensors = value if isinstance(value, (tuple, list)) else (value,)
+                    for tensor in tensors:
+                        zero = zero + tensor.float().sum() * 0.0
+            return zero
 
         loss = self.main_loss(out.float(), labels)
         if aux is None:
@@ -141,5 +149,15 @@ class EFRAFormerLoss(nn.Module):
                 aux["opt_logits"][i], aux["aux_logits"][i], optical, auxiliary, mask,
             )
             loss = loss + weight * (self.edl_weight * edl + self.brca_weight * brca)
+            if "opt_seg_logits" in aux and "aux_seg_logits" in aux:
+                opt_seg_logits = aux["opt_seg_logits"][i].float()
+                aux_seg_logits = aux["aux_seg_logits"][i].float()
+                if mask.any():
+                    aux_seg = (self.main_loss(opt_seg_logits, target)
+                               + self.main_loss(aux_seg_logits, target))
+                else:
+                    # Nearest-neighbor downsampling can miss all valid pixels.
+                    aux_seg = (opt_seg_logits.sum() + aux_seg_logits.sum()) * 0.0
+                loss = loss + weight * self.aux_seg_weight * aux_seg
 
         return loss + self.edge_weight * self.edge(aux["edge_logits"], labels, valid)

@@ -1,5 +1,7 @@
 """EFRA-Former for optical and DSM/SAR semantic segmentation."""
 
+import math
+
 import timm
 import torch
 from torch import nn
@@ -84,36 +86,44 @@ class AuxiliaryBandTransform:
 
 
 class AuxAdaptiveStem(nn.Module):
-    """Standardize one auxiliary band, then refine its smoothed gradients."""
+    """Preserve absolute and log intensities while refining signed surface gradients."""
 
     def __init__(self):
         super().__init__()
-        self.norm = _SafeBatchNorm2d(1)
         gaussian = torch.tensor([[1., 2., 1.], [2., 4., 2.], [1., 2., 1.]]) / 16
         sobel = torch.tensor([[-1., 0., 1.], [-2., 0., 2.], [-1., 0., 1.]]) / 8
         self.register_buffer("gaussian", gaussian.reshape(1, 1, 3, 3))
         self.register_buffer("sobel", torch.stack((sobel, sobel.t())).unsqueeze(1))
         self.refine = nn.Sequential(
-            _conv_bn(3, 16, kernel=3),
-            _conv_bn(16, 3, kernel=3, activate=False),
+            nn.Conv2d(4, 16, 3, padding=1, bias=False),
+            nn.GroupNorm(4, 16),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(16, 3, 3, padding=1),
         )
 
     def forward(self, dsm):
-        dsm = dsm.float()
-        if dsm.ndim == 5 and dsm.shape[1] == 1:
-            # The dataset can add a singleton axis to an HWC TIFF.
-            dsm = dsm.mean(dim=-1)
-        elif dsm.ndim == 3:
-            dsm = dsm.unsqueeze(1)
-        if dsm.ndim != 4 or dsm.shape[1] not in (1, 3):
-            raise ValueError("Expected a single-band or RGB auxiliary image")
-        if dsm.shape[1] == 3:
-            dsm = dsm.mean(dim=1, keepdim=True)
-        x = self.norm(dsm.to(dtype=self.norm.weight.dtype))
-        smooth = F.conv2d(F.pad(x, (1, 1, 1, 1), mode="replicate"), self.gaussian)
-        grad = F.conv2d(F.pad(smooth, (1, 1, 1, 1), mode="replicate"), self.sobel)
-        features = torch.cat((x, grad.abs().to(dtype=x.dtype)), dim=1)
-        return features + self.refine(features)
+        with _without_autocast(dsm):
+            dsm_f = dsm.float()
+            if dsm_f.ndim == 5 and dsm_f.shape[1] == 1:
+                # The dataset can add a singleton axis to an HWC TIFF.
+                dsm_f = dsm_f.mean(dim=-1)
+            elif dsm_f.ndim == 3:
+                dsm_f = dsm_f.unsqueeze(1)
+            if dsm_f.ndim != 4 or dsm_f.shape[1] not in (1, 3):
+                raise ValueError("Expected a single-band or RGB auxiliary image")
+            if dsm_f.shape[1] == 3:
+                dsm_f = dsm_f.mean(dim=1, keepdim=True)
+
+            c1 = dsm_f / 255.0
+            c2 = torch.log1p(dsm_f.clamp_min(0.0)) / math.log(256.0)
+            smooth = F.conv2d(F.pad(c1, (1, 1, 1, 1), mode="replicate"), self.gaussian.float())
+            grad = F.conv2d(F.pad(smooth, (1, 1, 1, 1), mode="replicate"), self.sobel.float())
+            grad_mag = torch.sqrt(grad.square().sum(dim=1, keepdim=True) + _EPS)
+            raw4 = torch.cat((c1, c2, grad), dim=1)
+            shortcut = torch.cat((c1, c2, grad_mag), dim=1)
+
+        dtype = self.refine[0].weight.dtype
+        return shortcut.to(dtype=dtype) + self.refine(raw4.to(dtype=dtype))
 
 
 class HaarWavelet2D(nn.Module):
@@ -264,8 +274,12 @@ class EvidentialDSFusion(nn.Module):
     def __init__(self, channels, num_classes, use_prior=False, max_evidence=50.0):
         super().__init__()
         self.max_evidence = max_evidence
-        self.opt_head = self._head(channels, num_classes)
-        self.aux_head = self._head(channels, num_classes)
+        self.opt_stem = self._stem(channels)
+        self.aux_stem = self._stem(channels)
+        self.opt_evid_head = nn.Conv2d(channels, num_classes, 1)
+        self.aux_evid_head = nn.Conv2d(channels, num_classes, 1)
+        self.opt_seg_head = nn.Conv2d(channels, num_classes, 1)
+        self.aux_seg_head = nn.Conv2d(channels, num_classes, 1)
         self.prior_logit = nn.Parameter(torch.zeros(())) if use_prior else None
         self.refine = nn.Sequential(
             _conv_bn(2 * channels + 1, channels, kernel=3),
@@ -273,11 +287,10 @@ class EvidentialDSFusion(nn.Module):
         )
 
     @staticmethod
-    def _head(channels, num_classes):
+    def _stem(channels):
         return nn.Sequential(
             _conv_bn(channels, channels, kernel=3),
             nn.Dropout(0.1),
-            nn.Conv2d(channels, num_classes, 1),
         )
 
     @staticmethod
@@ -302,8 +315,10 @@ class EvidentialDSFusion(nn.Module):
     def forward(self, opt, aux, prev=None):
         if (prev is None) != (self.prior_logit is None):
             raise ValueError("A previous opinion is required exactly at the two finer scales")
-        opt_logits = self.opt_head(opt)
-        aux_logits = self.aux_head(aux)
+        opt_feat = self.opt_stem(opt)
+        aux_feat = self.aux_stem(aux)
+        opt_logits = self.opt_evid_head(opt_feat)
+        aux_logits = self.aux_evid_head(aux_feat)
         with _without_autocast(opt):
             opt_alpha = 1.0 + F.softplus(opt_logits.float()).clamp_max(self.max_evidence)
             aux_alpha = 1.0 + F.softplus(aux_logits.float()).clamp_max(self.max_evidence)
@@ -340,6 +355,9 @@ class EvidentialDSFusion(nn.Module):
             "aux_alpha": aux_alpha,
             "fused_alpha": fused_alpha,
         }
+        if self.training:
+            evidence["opt_seg_logits"] = self.opt_seg_head(opt_feat)
+            evidence["aux_seg_logits"] = self.aux_seg_head(aux_feat)
         return fused, opt + opt_part, aux + aux_part, evidence
 
 
