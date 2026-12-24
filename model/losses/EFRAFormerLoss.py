@@ -1,5 +1,7 @@
 """Segmentation, evidential, reliability distillation and edge supervision."""
 
+from typing import Optional, Tuple
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -95,7 +97,9 @@ class EFRAFormerLoss(nn.Module):
 
     def __init__(self, ignore_index=255, stage_weights=(0.40, 0.25, 0.15),
                  edl_weight=0.15, kl_weight=0.05, brca_weight=0.20,
-                 temperature=2.0, edge_weight=0.20, aux_seg_weight=0.40):
+                 temperature=2.0, edge_weight=0.20, aux_seg_weight=0.40,
+                 aux_seg_full_res: bool = False,
+                 aux_seg_scales: Optional[Tuple[int, ...]] = None):
         super().__init__()
         if len(stage_weights) != 3:
             raise ValueError("Expected three stage weights in fine-to-coarse order")
@@ -103,6 +107,11 @@ class EFRAFormerLoss(nn.Module):
         self.ignore_index = -100 if ignore_index is None else ignore_index
         self.stage_weights = tuple(stage_weights)
         self.aux_seg_weight = aux_seg_weight
+        self.aux_seg_full_res = aux_seg_full_res
+        scales = (0, 1, 2) if aux_seg_scales is None else tuple(aux_seg_scales)
+        if any(type(i) is not int or i not in (0, 1, 2) for i in scales):
+            raise ValueError("aux_seg_scales must contain only integer indices 0, 1 or 2")
+        self.aux_seg_scales = tuple(dict.fromkeys(scales))
         self.edl_weight = edl_weight
         self.brca_weight = brca_weight
         self.edge_weight = edge_weight
@@ -152,7 +161,20 @@ class EFRAFormerLoss(nn.Module):
             if "opt_seg_logits" in aux and "aux_seg_logits" in aux:
                 opt_seg_logits = aux["opt_seg_logits"][i].float()
                 aux_seg_logits = aux["aux_seg_logits"][i].float()
-                if mask.any():
+                if self.aux_seg_weight <= 0.0 or i not in self.aux_seg_scales:
+                    # Keep both unused projections in DDP's graph without resizing them.
+                    loss = loss + (opt_seg_logits.sum() + aux_seg_logits.sum()) * 0.0
+                    continue
+                if self.aux_seg_full_res:
+                    # The full target can be valid even when nearest downsampling misses it.
+                    opt_seg_logits = F.interpolate(opt_seg_logits, size=labels.shape[-2:],
+                                                   mode="bilinear", align_corners=False)
+                    aux_seg_logits = F.interpolate(aux_seg_logits, size=labels.shape[-2:],
+                                                   mode="bilinear", align_corners=False)
+                    aux_seg = 0.5 * (self.main_loss(opt_seg_logits, labels)
+                                     + self.main_loss(aux_seg_logits, labels))
+                elif mask.any():
+                    # Preserve the original sum over modalities at native resolution.
                     aux_seg = (self.main_loss(opt_seg_logits, target)
                                + self.main_loss(aux_seg_logits, target))
                 else:

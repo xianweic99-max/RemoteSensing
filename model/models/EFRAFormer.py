@@ -88,12 +88,13 @@ class AuxiliaryBandTransform:
 class AuxAdaptiveStem(nn.Module):
     """Preserve absolute and log intensities while refining signed surface gradients."""
 
-    def __init__(self):
+    def __init__(self, use_input_norm: bool = False):
         super().__init__()
         gaussian = torch.tensor([[1., 2., 1.], [2., 4., 2.], [1., 2., 1.]]) / 16
         sobel = torch.tensor([[-1., 0., 1.], [-2., 0., 2.], [-1., 0., 1.]]) / 8
         self.register_buffer("gaussian", gaussian.reshape(1, 1, 3, 3))
         self.register_buffer("sobel", torch.stack((sobel, sobel.t())).unsqueeze(1))
+        self.in_norm = _SafeBatchNorm2d(5) if use_input_norm else None
         self.refine = nn.Sequential(
             nn.Conv2d(4, 16, 3, padding=1, bias=False),
             nn.GroupNorm(4, 16),
@@ -102,6 +103,7 @@ class AuxAdaptiveStem(nn.Module):
         )
 
     def forward(self, dsm):
+        dtype = self.refine[0].weight.dtype
         with _without_autocast(dsm):
             dsm_f = dsm.float()
             if dsm_f.ndim == 5 and dsm_f.shape[1] == 1:
@@ -119,11 +121,18 @@ class AuxAdaptiveStem(nn.Module):
             smooth = F.conv2d(F.pad(c1, (1, 1, 1, 1), mode="replicate"), self.gaussian.float())
             grad = F.conv2d(F.pad(smooth, (1, 1, 1, 1), mode="replicate"), self.sobel.float())
             grad_mag = torch.sqrt(grad.square().sum(dim=1, keepdim=True) + _EPS)
-            raw4 = torch.cat((c1, c2, grad), dim=1)
-            shortcut = torch.cat((c1, c2, grad_mag), dim=1)
+            if self.in_norm is not None:
+                # Normalize each physical band once, preserving both branches' channel order.
+                feats5 = torch.cat((c1, c2, grad_mag, grad), dim=1)
+                norm5 = self.in_norm(feats5.to(dtype=self.in_norm.weight.dtype))
+                norm5 = norm5.to(dtype=dtype)
+                shortcut = norm5[:, :3]
+                refine_in = norm5[:, [0, 1, 3, 4]]
+            else:
+                refine_in = torch.cat((c1, c2, grad), dim=1).to(dtype=dtype)
+                shortcut = torch.cat((c1, c2, grad_mag), dim=1).to(dtype=dtype)
 
-        dtype = self.refine[0].weight.dtype
-        return shortcut.to(dtype=dtype) + self.refine(raw4.to(dtype=dtype))
+        return shortcut + self.refine(refine_in)
 
 
 class HaarWavelet2D(nn.Module):
@@ -539,8 +548,13 @@ class EFRAFormer(nn.Module):
 
     def __init__(self, num_classes=6, use_ir=False, decode_channels=128, num_heads=8,
                  pretrained=True, backbone_name="swsl_resnet50",
-                 aux_backbone_name="swsl_resnet50", drop_path=0.1):
+                 aux_backbone_name="swsl_resnet50", drop_path=0.1,
+                 aux_stem_norm: bool = False, aux_refine_init_scale: float = 1.0):
         super().__init__()
+        if not math.isfinite(aux_refine_init_scale) or aux_refine_init_scale < 0:
+            raise ValueError("aux_refine_init_scale must be finite and non-negative")
+        self.aux_stem_norm = aux_stem_norm
+        self.aux_refine_init_scale = float(aux_refine_init_scale)
         self.use_ir = use_ir
         self.backbone = _make_backbone(
             backbone_name, 4 if use_ir else 3, (0, 1, 2, 3, 4), pretrained,
@@ -549,7 +563,7 @@ class EFRAFormer(nn.Module):
         opt_widths = self.backbone.feature_info.channels()
         aux_widths = self.dsmbackbone.feature_info.channels()
 
-        self.aux_stem = AuxAdaptiveStem()
+        self.aux_stem = AuxAdaptiveStem(use_input_norm=aux_stem_norm)
         widths = (decode_channels,) * 3 + (2 * decode_channels,)
         self.opt_proj = nn.ModuleList(
             _conv_bn(cin, cout) for cin, cout in zip(opt_widths[1:], widths)
@@ -572,6 +586,9 @@ class EFRAFormer(nn.Module):
         for module in (self.aux_stem, self.opt_proj, self.aux_proj, self.calibration,
                        self.bottleneck, self.decoder, self.head):
             _initialize(module)
+        if self.aux_refine_init_scale != 1.0:
+            with torch.no_grad():
+                self.aux_stem.refine[-1].weight.mul_(self.aux_refine_init_scale)
 
     def _optical_input(self, vis, ir):
         if vis.shape[1] == 2:

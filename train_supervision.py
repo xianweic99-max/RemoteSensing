@@ -25,8 +25,9 @@ def seed_everything(seed):
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = True
+    torch.backends.cudnn.benchmark = False
 
 
 def get_args():
@@ -335,6 +336,8 @@ class Supervision_Train(pl.LightningModule):
 # training
 def main():
     args = get_args()
+    # Importing the config constructs and initializes the network.
+    seed_everything(42)
     config = apply_exp_config(py2cfg(args.config_path), args.config_path)
     setup_file_logging(config.train_log_path, header=f"TRAIN {config.dataset_name}/{config.exp_name}")
     if _is_primary_process():
@@ -344,12 +347,20 @@ def main():
             f"tb={config.tb_log_dir}/{config.log_name} | "
             f"log={config.train_log_path}"
         )
+        if getattr(config.net, "aux_stem_norm", False) and hasattr(config.loss, "aux_seg_scales"):
+            print(
+                f"[EFRAFormer] aux_stem_norm={config.net.aux_stem_norm} | "
+                f"aux_refine_init_scale={config.net.aux_refine_init_scale} | "
+                f"edl_weight={config.loss.edl_weight} | aux_seg_weight={config.loss.aux_seg_weight} | "
+                f"aux_seg_full_res={config.loss.aux_seg_full_res} | aux_seg_scales={config.loss.aux_seg_scales}"
+            )
         warn_versioned_checkpoints(
             config.weights_path,
             config.weights_name,
             is_train=True,
             resume_ckpt_path=config.resume_ckpt_path,
         )
+    # Reset the training RNG stream after config construction.
     seed_everything(42)
 
     checkpoint_callback = ModelCheckpoint(
@@ -378,6 +389,7 @@ def main():
         devices=config.gpus,
         max_epochs=config.max_epoch,
         accelerator='gpu',
+        benchmark=False,
         check_val_every_n_epoch=config.check_val_every_n_epoch,
         callbacks=[checkpoint_callback],
         strategy=strategy,
